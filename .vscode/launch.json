@@ -5,7 +5,7 @@
         "request": "launch",
         "name": "Launch",
         "program": "${workspaceFolder}/vcp/target/debug/vcp.exe",
-        "args": [],
+        "args": ["--simulate"],
         "cwd": "${workspaceFolder}"
     }
     ]

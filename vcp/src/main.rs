@@ -1,224 +1,306 @@
-#![allow(dead_code)]
-#![allow(unused_variables)]
+mod controller;
+mod ddc;
+mod debug;
+#[cfg(any(target_os = "linux", test))]
+mod display;
+#[cfg(target_os = "linux")]
+mod hardware;
 
-use rppal::gpio::Gpio;
-use rppal::gpio::Trigger::FallingEdge;
-
-use rppal::i2c::I2c;
-//use rppal::pwm::{Channel, Pwm};
-use rppal::spi::{Bus, Mode, SlaveSelect, Spi};
-//use rppal::uart::{Parity, Uart};
-use std::thread;
-use std::time::{SystemTime, Duration};
-use std::error::Error;
-use std::process::Command;
-use std::str;
-
-use std::str::FromStr;
-use std::collections::VecDeque;
-use std::cmp::{min, max};
-use std::sync::mpsc::{Sender, Receiver};
-use std::sync::mpsc;
-
-extern crate daemonize;
-use std::fs::File;
-use daemonize::Daemonize;
 use clap::Parser;
-
-use crate::brightness::Brightness;
+use controller::{Button, Controller, Request};
+use ddc::Ddc;
+use std::error::Error;
+use std::io;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(
+    author,
+    version,
+    about = "Two-button DDC controller with Waveshare LCD feedback"
+)]
 struct Args {
+    /// Legacy background mode. Prefer the supplied systemd service.
     #[arg(short, long)]
     daemonize: bool,
+    /// Run without GPIO, LCD, or a real monitor (1/2 selects input, +/- adjusts brightness).
+    #[arg(long)]
+    simulate: bool,
+    /// Use backlight feedback only, without initializing SPI or the LCD.
+    #[arg(long)]
+    no_lcd: bool,
+    #[arg(long, default_value = "ddcutil")]
+    ddcutil: String,
+    /// Select the HDMI DDC I2C bus explicitly.
+    #[arg(long)]
+    bus: Option<u8>,
+    #[arg(long, default_value = "5", value_parser = clap::value_parser!(u64).range(1..=60))]
+    timeout_secs: u64,
 }
 
-
-pub struct Hw {
-    pub gpio: Gpio,
-    pub i2c: I2c,
-    //pub pwm: Pwm,
-    pub spi: Spi,
-    //pub uart: Uart
-    pub brightness: Brightness,
-
+enum Event {
+    Button(Button),
+    Complete(Request, Result<u16, String>),
+    Quit,
 }
 
-impl Hw {
-    pub fn new() -> Hw {
-        Hw {
-            gpio: Gpio::new().unwrap(),
-            i2c: I2c::new().unwrap(),
-            // pwm: Pwm::new(Channel::Pwm0).unwrap(),
-            spi: Spi::new(Bus::Spi0, SlaveSelect::Ss0, 16_000_000, Mode::Mode0).unwrap(),
-            //uart: Uart::new(115_200, Parity::None, 8, 1).unwrap(),
-            brightness: Brightness::new(),
+trait Feedback {
+    fn update(&mut self, state: &Controller) -> Result<(), Box<dyn Error>>;
+    fn backlight(&mut self, on: bool);
+}
+
+struct Console;
+
+impl Feedback for Console {
+    fn update(&mut self, state: &Controller) -> Result<(), Box<dyn Error>> {
+        println!(
+            "page={:?} input={:?} requested={:?} brightness={:?} requested={:?} status={:?} error={:?}",
+            state.page,
+            state.input.map(controller::Input::label),
+            state.requested_input().map(controller::Input::label),
+            state.brightness,
+            state.desired_brightness,
+            state.status,
+            state.error
+        );
+        match state.page {
+            debug::Page::Status => {}
+            debug::Page::Command => {
+                println!("DDC COMMAND\n{}", debug::command_lines(state).join("\n"));
+            }
+            debug::Page::Error => {
+                println!(
+                    "LAST DDC ERROR {}/{}\n{}",
+                    state.error_page + 1,
+                    debug::error_page_count(state),
+                    debug::visible_error_lines(state).join("\n")
+                );
             }
         }
+        Ok(())
     }
 
-    
-const DP1: &str = "0x0f";
-const DP2: &str = "0x10";
-// const JOY_UP: u8= 6;
-// const JOY_DOWN: u8= 19;
-const JOY_LEFT: u8= 5;
-const JOY_RIGHT: u8= 26;
-// const JOY_PRESS: u8= 13;
-const KEY1: u8= 21;
-// const KEY2: u8= 20;
-const KEY3: u8= 16;
-// const MOSI: u8 = 10;
-// const SCLK: u8 = 11;
-// const CS: u8 = 8;
-// const DC: u8 = 25;
-// const RST: u8 = 27;
-const BL: u8 = 24;
-
-
-
-fn setdp(dp: &str)  {
-    let mut cmd = Command::new("ddcutil");
-    let cmd = cmd.args(["setvcp", "60", &dp]);
-
-    let output = cmd.output()
-                            .expect("failed to execute process");
-
-    println!("Setting DP {}:  {:?}: {}: {}", dp, cmd.get_args(), output.status, String::from_utf8(output.stdout).unwrap() );
-
-    
+    fn backlight(&mut self, on: bool) {
+        println!("Backlight: {}", if on { "on" } else { "off" });
+    }
 }
 
-fn getdp() -> Result<String, Box<dyn Error>> {
-    let mut cmd = Command::new("ddcutil");
-    let cmd = cmd.args(["getvcp", "60"]);
-
-    let output = cmd.output()
-                            .expect("failed to execute process");
-    let s = match str::from_utf8(&output.stdout) {
-        Ok(v) => v,
-        Err(e) => panic!("Invalid utf-8: {}", e)
+fn worker(requests: Receiver<Request>, events: SyncSender<Event>, args: &Args) {
+    let ddc = Ddc {
+        executable: args.ddcutil.clone(),
+        bus: args.bus,
+        timeout: Duration::from_secs(args.timeout_secs),
     };
-    Ok(s.to_string())
+    let simulate = args.simulate;
+    thread::spawn(move || {
+        let mut brightness = 50;
+        let mut input = 0x0f;
+        for request in requests {
+            let result = if simulate {
+                thread::sleep(Duration::from_millis(250));
+                Ok(match request {
+                    Request::ReadBrightness => brightness,
+                    Request::ReadInput => input,
+                    Request::SetBrightness(value) => {
+                        brightness = value;
+                        value
+                    }
+                    Request::SetInput(value) => {
+                        input = value.value();
+                        input
+                    }
+                })
+            } else {
+                ddc.execute(request)
+            };
+            if events.send(Event::Complete(request, result)).is_err() {
+                break;
+            }
+        }
+    });
 }
 
-fn daemonize() {
-    let stdout = File::create("log").unwrap();
-    let stderr = File::create("log.err").unwrap();
+fn console_buttons(events: SyncSender<Event>) {
+    thread::spawn(move || {
+        println!("Enter 1, 2, +, -, u (page up), d (page down), or q, then Return.");
+        for line in io::stdin().lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    eprintln!("Cannot read console: {error}");
+                    break;
+                }
+            };
+            for character in line.chars() {
+                let event = match character {
+                    '1' => Event::Button(Button::InputOne),
+                    '2' => Event::Button(Button::InputTwo),
+                    '+' => Event::Button(Button::Brighter),
+                    '-' => Event::Button(Button::Dimmer),
+                    'u' => Event::Button(Button::PageUp),
+                    'd' => Event::Button(Button::PageDown),
+                    'q' => Event::Quit,
+                    _ => continue,
+                };
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+        }
+        if let Err(error) = events.send(Event::Quit) {
+            eprintln!("Console event receiver closed: {error}");
+        }
+    });
+}
 
-    let daemonize = Daemonize::new()
-        .umask(0o077)    // Set umask, `0o027` by default.
-        .stdout(stdout)  // Redirect stdout to `/tmp/daemon.out`.
-        .stderr(stderr)  // Redirect stderr to `/tmp/daemon.err`.
-        .privileged_action(|| "Executed before drop privileges");
-
-    match daemonize.start() {
-        Ok(_) => println!("Success, daemonized"),
-        Err(e) => eprintln!("Error, {}", e),
+fn run(
+    mut feedback: Box<dyn Feedback>,
+    events: Receiver<Event>,
+    requests: SyncSender<Request>,
+) -> Result<(), Box<dyn Error>> {
+    let mut state = Controller::new(Instant::now());
+    feedback.update(&state)?;
+    feedback.backlight(true);
+    loop {
+        if let Some(request) = state.next_request() {
+            requests.send(request)?;
+            feedback.update(&state)?;
+        }
+        let event = if let Some(deadline) = state.next_deadline() {
+            match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Err("event channel closed".into()),
+            }
+        } else {
+            Some(events.recv()?)
+        };
+        let now = Instant::now();
+        let was_on = state.backlight_until.is_some();
+        let received_event = event.is_some();
+        let timer_changed = state.process_timers(now);
+        match event {
+            Some(Event::Button(button)) => state.press(button, now),
+            Some(Event::Complete(request, result)) => state.complete(request, result, now),
+            Some(Event::Quit) => {
+                feedback.backlight(false);
+                return Ok(());
+            }
+            None => {}
+        }
+        let is_on = state.backlight_until.is_some();
+        if received_event || timer_changed {
+            feedback.update(&state)?;
+        }
+        if was_on != is_on {
+            feedback.backlight(is_on);
+        }
     }
-
 }
-#[derive(Debug)]
-enum Action {
-    SetDP1,
-    SetDP2,
-    BrightnessUp,
-    BrightnessDown,
-    LcdOn,
-    LcdOff,
-    LcdFlash,
-    WaitUntil{event_time: SystemTime, next_action: Box<Action>},
-    NeverUsed, // avoid a silly rust warning
-}
-
-
-impl Action {
-    pub fn future(self, millis: u64) -> Action {
-        let now = SystemTime::now();
-        println!("now: {:?}", now);
-        Action::WaitUntil{event_time: now + Duration::from_millis(millis), next_action: Box::new(self)}
-    }
-}
-const DEBOUNCE_DURATION: Duration = Duration::from_millis(100);
-
-fn process_wait_event(tx: &Sender<Action>, event_time: SystemTime, next_action: Box<Action>) {
-    println!("{:?} : {:?}",event_time, SystemTime::now());
-    if event_time > SystemTime::now() {
-        println!("Delaying more");
-        let _ = tx.send(Action::WaitUntil{event_time, next_action});
-        return;
-    }
-    let _ = tx.send(*next_action);
-}
-
-fn change_dp(tx: &Sender<Action>, dp: &str) {
-    let _ = tx.send(Action::LcdFlash);
-    setdp(dp);
-    println!("{}: {}", dp, getdp().unwrap());
-}
-
 
 fn main() -> Result<(), Box<dyn Error>> {
-
     let args = Args::parse();
-    if args.daemonize == true {
-        daemonize();
+    if args.daemonize {
+        #[cfg(target_os = "linux")]
+        daemonize::Daemonize::new()
+            .stdout(std::fs::File::create("vcp.log")?)
+            .stderr(std::fs::File::create("vcp.err")?)
+            .start()?;
+        #[cfg(not(target_os = "linux"))]
+        return Err("--daemonize is only supported on Linux".into());
     }
-
-    let (tx, rx): (Sender<Action>, Receiver<Action>) = mpsc::channel();
-
-    let mut hwconfig = Hw::new();
-    
-    let mut bl_p = hwconfig.gpio.get(BL)?.into_output();
-    let mut key1 = hwconfig.gpio.get(KEY1)?.into_input_pullup();
-    let mut key3 = hwconfig.gpio.get(KEY3)?.into_input_pullup();
-    let mut joyleft = hwconfig.gpio.get(JOY_LEFT)?.into_input_pullup();
-    let mut joyright = hwconfig.gpio.get(JOY_RIGHT)?.into_input_pullup();
-
-    // changing the pull up triggers an edge, which can get caught by the interrupt handlers bellow
-    // wait here a bit to let it settle
-    thread::sleep(Duration::from_millis(50)); 
-
-
-    let thread_tx = tx.clone();
-    let _ = key1.set_async_interrupt(FallingEdge, move |_| { let _ = thread_tx.send(Action::SetDP1); })
-                .expect("Could not configure Key1");
-    
-    let thread_tx = tx.clone();
-    let _ = key3.set_async_interrupt(FallingEdge, move |_| { let _ = thread_tx.send(Action::SetDP2); })
-                .expect("Could not configure Key3");
-
-    let thread_tx = tx.clone();
-    let _ = joyleft.set_async_interrupt(FallingEdge, move |_| { let _ = thread_tx.send(Action::BrightnessDown);})
-                .expect("Could not configure JOY LEFT");
-
-    let thread_tx = tx.clone();
-    let _ = joyright.set_async_interrupt(FallingEdge, move |_| {let _ = thread_tx.send(Action::BrightnessUp);})
-                .expect("Could not configure JOY RIGHT");
-
-    let _ = tx.send(Action::LcdOff);
-
-    println!("Brightness: {:?}",hwconfig.brightness.brightness);
-    println!("Current DP: {}", getdp().unwrap());
-    println!("Listening for key commands");
-
-    loop {
-            let msg = rx.recv().unwrap();
-            println!("Message: {:?}", msg);
-            match msg {
-                Action::SetDP1 => {change_dp(&tx, DP1);}
-                Action::SetDP2 => {change_dp(&tx, DP2);}
-                Action::BrightnessUp => {hwconfig.brightness.increase(25);}
-                Action::BrightnessDown => {hwconfig.brightness.decrease(25);}
-                Action::LcdFlash => {let _ = tx.send(Action::LcdOn); let _ = tx.send(Action::LcdOff.future(1000));}
-                Action::LcdOn => {bl_p.set_high();}
-                Action::LcdOff => {bl_p.set_low();}
-                Action::WaitUntil{ event_time, next_action} => { process_wait_event(&tx, event_time, next_action); }
-                _ =>  {println!("Unhandled message"); continue}
-            }
-    }
-    // never exit
+    let (events_tx, events_rx) = mpsc::sync_channel(32);
+    let (requests_tx, requests_rx) = mpsc::sync_channel(1);
+    let feedback: Box<dyn Feedback> = if args.simulate {
+        console_buttons(events_tx.clone());
+        Box::new(Console)
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            Box::new(hardware::Hardware::new(events_tx.clone(), !args.no_lcd)?)
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err("GPIO hardware requires Linux; use --simulate on this host".into());
+    };
+    worker(requests_rx, events_tx, &args);
+    run(feedback, events_rx, requests_tx)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use controller::Input;
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        input: Option<Input>,
+        brightness: Option<u16>,
+        desired_brightness: Option<u16>,
+    }
+
+    struct RecordingFeedback(mpsc::Sender<Snapshot>);
+
+    impl Feedback for RecordingFeedback {
+        fn update(&mut self, state: &Controller) -> Result<(), Box<dyn Error>> {
+            self.0.send(Snapshot {
+                input: state.input,
+                brightness: state.brightness,
+                desired_brightness: state.desired_brightness,
+            })?;
+            Ok(())
+        }
+
+        fn backlight(&mut self, _on: bool) {}
+    }
+
+    #[test]
+    fn event_loop_processes_buttons_while_ddc_request_is_pending() {
+        let (events_tx, events_rx) = mpsc::sync_channel(32);
+        let (requests_tx, requests_rx) = mpsc::sync_channel(1);
+        let (snapshots_tx, snapshots_rx) = mpsc::channel();
+        let event_loop = thread::spawn(move || {
+            run(
+                Box::new(RecordingFeedback(snapshots_tx)),
+                events_rx,
+                requests_tx,
+            )
+            .unwrap();
+        });
+        let timeout = Duration::from_secs(3);
+        assert_eq!(
+            requests_rx.recv_timeout(timeout).unwrap(),
+            Request::ReadBrightness
+        );
+        events_tx
+            .send(Event::Complete(Request::ReadBrightness, Ok(50)))
+            .unwrap();
+        assert_eq!(
+            requests_rx.recv_timeout(timeout).unwrap(),
+            Request::ReadInput
+        );
+        events_tx
+            .send(Event::Complete(Request::ReadInput, Ok(0x0f)))
+            .unwrap();
+        events_tx.send(Event::Button(Button::InputTwo)).unwrap();
+        let request = requests_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(request, Request::SetInput(Input::Two));
+        events_tx.send(Event::Button(Button::Brighter)).unwrap();
+        loop {
+            let snapshot = snapshots_rx.recv_timeout(timeout).unwrap();
+            if snapshot.desired_brightness == Some(55) {
+                assert_eq!(snapshot.input, Some(Input::One));
+                assert_eq!(snapshot.brightness, Some(50));
+                break;
+            }
+        }
+        assert!(requests_rx.try_recv().is_err());
+        events_tx.send(Event::Complete(request, Ok(0x10))).unwrap();
+        let request = requests_rx.recv_timeout(timeout).unwrap();
+        assert_eq!(request, Request::SetBrightness(55));
+        events_tx.send(Event::Complete(request, Ok(55))).unwrap();
+        events_tx.send(Event::Quit).unwrap();
+        event_loop.join().unwrap();
+    }
+}

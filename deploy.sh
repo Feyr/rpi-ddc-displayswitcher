@@ -3,10 +3,12 @@
 set -o errexit
 set -o nounset
 set -o pipefail
-set -o xtrace
+readonly TARGET_HOST="${TARGET_HOST:-pi@raspberrypi}"
+readonly TARGET_PATH="${TARGET_PATH:-/home/pi/vcp}"
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly TARGET=arm-unknown-linux-musleabihf
 
-readonly TARGET_HOST=pi@raspberrypi
-readonly TARGET_PATH=/home/pi/hello-world
-readonly SOURCE_PATH=./target/release/hello-world
-
-cargo build --release
+cd "$SCRIPT_DIR/vcp"
+cross build --locked --release --target "$TARGET"
+scp "target/$TARGET/release/vcp" "$TARGET_HOST:$TARGET_PATH"
+echo "Uploaded to $TARGET_HOST:$TARGET_PATH (service installation is documented in README.md)"

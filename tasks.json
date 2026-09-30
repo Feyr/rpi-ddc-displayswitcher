@@ -7,12 +7,13 @@
         {
             "label": "cargo run",
             "type": "shell",
-            "command": "~/.cargo/bin/cargo", // note: full path to the cargo
+            "command": "cargo",
             "args": [
                 "run",
-                // "--release",
-                // "--",
-                // "arg1"
+                "--manifest-path",
+                "vcp\\Cargo.toml",
+                "--",
+                "--simulate"
             ],
             "group": {
                 "kind": "build",
