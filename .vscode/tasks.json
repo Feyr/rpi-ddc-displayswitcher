@@ -4,6 +4,12 @@
 		{
 			"type": "cargo",
 			"command": "run",
+			"args": [
+				"--manifest-path",
+				"vcp\\Cargo.toml",
+				"--",
+				"--simulate"
+			],
 			"problemMatcher": [
 				"$rustc"
 			],
