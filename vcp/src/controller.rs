@@ -22,6 +22,24 @@ impl Input {
         }
     }
 
+    pub fn reported_value(self) -> u16 {
+        // The G9's read-back codes differ from its working input-selection write codes.
+        match self {
+            Self::One => 0x03,
+            Self::Two => 0x04,
+        }
+    }
+
+    pub fn matches_reported(self, value: u16) -> bool {
+        value == self.reported_value() || value == self.value()
+    }
+
+    pub fn from_reported(value: u16) -> Option<Self> {
+        [Self::One, Self::Two]
+            .into_iter()
+            .find(|input| input.matches_reported(value))
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::One => "1",
@@ -326,11 +344,7 @@ impl Controller {
                         }
                     }
                     Request::ReadInput | Request::SetInput(_) => {
-                        self.input = match value {
-                            0x0f => Some(Input::One),
-                            0x10 => Some(Input::Two),
-                            _ => None,
-                        };
+                        self.input = Input::from_reported(value);
                     }
                 }
                 if self.error_feature == Some(request.feature()) {
@@ -364,6 +378,17 @@ impl Controller {
                 self.flash(now, ERROR_DURATION);
             }
         }
+    }
+
+    pub fn supersede(&mut self, request: Request) {
+        assert_eq!(self.in_flight, Some(request));
+        self.in_flight = None;
+        self.status = if self.error.is_some() {
+            Status::Error
+        } else {
+            Status::Ready
+        };
+        println!("DDC {request:?}: superseded by a newer input press");
     }
 
     fn flash(&mut self, now: Instant, duration: Duration) {
@@ -781,5 +806,61 @@ mod tests {
         );
         assert_eq!(state.input, Some(Input::One));
         assert_eq!(state.next_request(), Some(Request::SetInput(Input::One)));
+    }
+
+    #[test]
+    fn superseded_input_is_not_confirmed_or_reported_as_an_error() {
+        let now = Instant::now();
+        let mut state = idle_controller(now, 50);
+        state.input = Some(Input::One);
+        state.press(Button::InputTwo, now);
+        let request = state.next_request().unwrap();
+        state.press(Button::InputOne, now);
+        state.supersede(request);
+        assert_eq!(state.input, Some(Input::One));
+        assert!(state.error.is_none());
+        assert!(state.last_error.is_none());
+        assert!(state.last_command.is_none());
+        assert_eq!(state.next_request(), Some(Request::SetInput(Input::One)));
+    }
+
+    #[test]
+    fn g9_readback_aliases_are_distinct_and_do_not_change_write_codes() {
+        assert_eq!(Input::One.value(), 0x0f);
+        assert_eq!(Input::Two.value(), 0x10);
+        for (value, expected) in [
+            (0x03, Some(Input::One)),
+            (0x04, Some(Input::Two)),
+            (0x0f, Some(Input::One)),
+            (0x10, Some(Input::Two)),
+            (0x05, None),
+            (0x11, None),
+        ] {
+            assert_eq!(Input::from_reported(value), expected);
+        }
+        assert!(!Input::One.matches_reported(0x04));
+        assert!(!Input::Two.matches_reported(0x03));
+    }
+
+    #[test]
+    fn startup_and_completed_switch_decode_g9_reported_inputs() {
+        let now = Instant::now();
+        for (button, input) in [
+            (Button::InputOne, Input::One),
+            (Button::InputTwo, Input::Two),
+        ] {
+            let mut state = idle_controller(now, 50);
+            state.read_input = true;
+            assert_eq!(state.next_request(), Some(Request::ReadInput));
+            state.complete(Request::ReadInput, Ok(input.reported_value()), now);
+            assert_eq!(state.input, Some(input));
+            state.press(button, now);
+            let request = state.next_request().unwrap();
+            assert_eq!(request, Request::SetInput(input));
+            state.complete(request, Ok(input.reported_value()), now);
+            assert_eq!(state.input, Some(input));
+            assert_eq!(state.requested_input(), None);
+            assert_eq!(state.next_request(), None);
+        }
     }
 }
