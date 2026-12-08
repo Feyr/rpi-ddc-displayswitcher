@@ -30,6 +30,9 @@ pub fn command_lines(state: &Controller) -> Vec<String> {
     if let Some(request) = state.active_request() {
         lines.push("IN PROGRESS".into());
         lines.push(request_label(request));
+        if matches!(request, Request::SetInput(_)) {
+            lines.push("VERIFYING (45S MAX)".into());
+        }
         lines.push(String::new());
     }
     if let Some(record) = &state.last_command {

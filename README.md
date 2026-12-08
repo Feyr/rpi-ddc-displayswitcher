@@ -29,14 +29,28 @@ the rest or up to go back. Navigation wraps around and does not issue DDC comman
 The command page shows the active request and the last completed request/result.
 The last error remains available after recovery, until replaced by another error.
 
+The G9 uses different values for input writes and read-back:
+DP1 is selected with `0x0f` but reported as `0x03`; DP2 is selected with `0x10`
+but reported as `0x04`. Validation and the current-input display recognize these
+read-back values, as well as the standard `0x0f`/`0x10` responses. The write
+commands remain unchanged. `VCP 60 ERR`, timeouts, and "Display not found" during
+a transition are not treated as successful validation.
+
 Input buttons resend the DDC command even if the requested input matches the
 cached current input. This lets another press recover from a missed switch or
 lost monitor sync. A press during an active command retains one pending input
 request (the latest selection), including a retry of the same input. Completion
 or failure of the active command does not discard that pending press.
+Each switch writes VCP 60 and then reads it back. If the monitor reports another
+input, or a write/read fails, the worker immediately repeats the write/read pair
+with no additional delay, for up to **45 seconds total**. It stops as soon as a
+read reports the requested input. Each command's timeout is capped by the
+remaining 45-second budget; the normal `ddcutil` protocol delays still apply.
+A newer input press supersedes the active attempt (including an in-progress DDC
+process) and starts a fresh 45-second window for the latest selection.
 
 The LCD shows a large **1** or **2**, the current input, brightness, and command
-status. A requested input is yellow until its DDC write succeeds; failures are
+status. A requested input is yellow until its read-back validation succeeds; failures are
 red and retain the last successfully read/written state. `?` means the input is
 unknown or is neither of the two DisplayPort inputs.
 
@@ -53,7 +67,11 @@ subsequent input requests coalesce to the latest selection and brightness presse
 update one bounded target (0-100%). Buttons and display timers remain responsive.
 Brightness is read before applying an adjustment if its current value is unknown;
 a failed read is reported and can be retried by pressing a brightness control.
-There are no automatic retry loops.
+Only input selection retries automatically. Brightness commands and startup
+queries do not retry. A switch that cannot be verified within 45 seconds reports
+an error on the LCD and in the log instead of updating the cached input.
+Brightness commands remain queued while the serialized worker validates a switch;
+buttons, debug navigation, and LCD timers stay responsive.
 
 ## Raspberry Pi setup
 
@@ -125,6 +143,7 @@ Enter `1`, `2`, `+`, `-`, `u` (page up), `d` (page down), or `q`, followed by Re
 The simulated worker has a
 250 ms delay, and the console reports state changes and backlight transitions.
 Enter `++` or `--` together to simulate a brightness double-click.
+Simulation uses the G9's `0x03`/`0x04` read-back values and the standard write values.
 Simulation does not access GPIO, SPI, or `ddcutil`.
 
 ```sh
@@ -136,5 +155,7 @@ cargo check --target arm-unknown-linux-musleabihf
 Tests cover debug navigation and error pagination, single/double-click timing,
 the one-minute LCD timeout, debounce, coalescing, brightness
 limits, error recovery, LCD frame contents, terse DDC parsing, and subprocess
-failure/timeout handling. Real LCD orientation, color, and monitor behavior still
+failure/timeout handling. Input-switch tests cover write/read retries, the exact
+45-second budget, immediate stop on a matching read, and cancellation by newer
+input presses. Real LCD orientation, color, and monitor behavior still
 need a check on the actual Pi/HAT.

@@ -89,6 +89,14 @@ impl Frame {
         self.text(&brightness, 4, 90, Rgb565::WHITE);
         let status = match state.status {
             Status::Starting => "STARTING",
+            Status::Working
+                if matches!(
+                    state.active_request(),
+                    Some(crate::controller::Request::SetInput(_))
+                ) =>
+            {
+                "VERIFYING INPUT"
+            }
             Status::Working => "WORKING...",
             Status::Ready => "READY",
             Status::Error => "DDC ERROR",
